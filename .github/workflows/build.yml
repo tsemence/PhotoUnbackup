@@ -1,27 +1,166 @@
-name: Build Android APK
+
+name: Build and publish F-Droid
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ['v*']
+
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: fdroid-pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: android-actions/setup-android@v4
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle :app:assembleDebug --stacktrace
-      - uses: actions/upload-artifact@v4
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/android-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          mkdir -p fdroid/repo
+
+          "$TOOLS/zipalign" -f -P 16 -v 4 \
+            app/build/outputs/apk/release/app-release-unsigned.apk \
+            "$RUNNER_TEMP/aligned.apk"
+
+          "$TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias photounbackup \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEYSTORE_PASSWORD \
+            --out fdroid/repo/PhotoUnbackup.apk \
+            "$RUNNER_TEMP/aligned.apk"
+
+          "$TOOLS/apksigner" verify \
+            --verbose fdroid/repo/PhotoUnbackup.apk
+
+          rm -f "$KEYSTORE"
+
+      - name: Install F-Droid tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fdroidserver
+
+      - name: Generate signed F-Droid repository
+        working-directory: fdroid
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          export KEYSTORE="$RUNNER_TEMP/fdroid-repo.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+
+          python3 - <<'PY'
+          import os
+          import json
+
+          config = {
+              "repo_url": "https://tsemence.github.io/PhotoUnbackup/fdroid/repo",
+              "repo_name": "PhotoUnbackup",
+              "repo_description": "PhotoUnbackup personal repository",
+              "archive_older": 0,
+              "make_current_version_link": False,
+              "keystore": os.environ["KEYSTORE"],
+              "keystorepass": os.environ["KEYSTORE_PASSWORD"],
+              "keypass": os.environ["KEYSTORE_PASSWORD"],
+              "repo_keyalias": "fdroidrepo",
+              "keydname": "CN=PhotoUnbackup F-Droid Repository",
+              "sdk_path": os.environ["ANDROID_HOME"],
+          }
+
+          with open("config.yml", "w") as f:
+              json.dump(config, f, indent=2)
+          PY
+
+          fdroid update --create-metadata --rename-apks
+
+          test -f repo/index-v1.jar
+
+          rm -f config.yml "$KEYSTORE"
+
+      - name: Prepare public website
+        run: |
+          mkdir -p public/fdroid
+          cp -r fdroid/repo public/fdroid/repo
+          touch public/.nojekyll
+          chmod -R a+rX public
+
+          cat > public/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>PhotoUnbackup</title>
+          </head>
+          <body>
+            <h1>PhotoUnbackup</h1>
+            <p>Personal F-Droid repository</p>
+            <a href="fdroid/repo/">F-Droid repository</a>
+            <p>
+              <a href="https://github.com/tsemence/PhotoUnbackup">
+                Source code on GitHub
+              </a>
+            </p>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: PhotoUnbackup-beta
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: PhotoUnbackup-release
+          path: fdroid/repo/*.apk
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
